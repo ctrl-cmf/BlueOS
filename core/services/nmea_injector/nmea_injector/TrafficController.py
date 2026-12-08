@@ -1,6 +1,7 @@
 #!/usr/bin/python
 
 import asyncio
+import re
 from enum import Enum
 from typing import Annotated, Dict, List, Tuple, Union
 
@@ -12,6 +13,32 @@ from nmea_injector.exceptions import UnsupportedSocketKind
 from nmea_injector.MavlinkNMEA import MavlinkGpsInput, parse_mavlink_from_sentence
 from nmea_injector.settings import NmeaInjectorSettingsSpecV1, SettingsV1
 from pydantic import BaseModel, Field
+
+# A sentence ends at its checksum or at the line ending, whichever comes first.
+SENTENCE_START = re.compile(rb"[$!]")
+SENTENCE_PATTERN = re.compile(rb"[$!][^$!*\r\n]*(?:\*[0-9A-Fa-f]{2}|(?=[\r\n$!]))")
+# Bound for the unfinished sentence kept between TCP reads
+MAX_PENDING_BYTES = 1024
+
+
+def forward_sentences(data: bytes, mavlink2rest: MavlinkMessenger) -> bytes:
+    """Forward every complete sentence in data and return the unfinished tail.
+    Sentences that cannot be converted are dropped, so bad input never reaches the transport."""
+    end = 0
+    for match in SENTENCE_PATTERN.finditer(data):
+        end = match.end()
+        try:
+            sentence = match.group().decode()
+            mavlink_package = TrafficController.parse_mavlink_package(sentence)
+        except (AttributeError, TypeError, ValueError) as error:
+            logger.debug(f"Dropped NMEA sentence {match.group()!r}: {error!r}")
+            continue
+        logger.info(f"Message received for component {mavlink2rest.component_id}: {sentence}")
+        asyncio.create_task(TrafficController.forward_message(mavlink_package, mavlink2rest))
+    tail = data[end:]
+    next_start = SENTENCE_START.search(tail)
+    pending = tail[next_start.start() :] if next_start else b""
+    return pending if len(pending) <= MAX_PENDING_BYTES else b""
 
 
 class SocketKind(str, Enum):
@@ -57,6 +84,7 @@ class TcpNmeaProtocol(asyncio.Protocol):
     def __init__(self, component_id: int) -> None:
         self.mavlink2rest = MavlinkMessenger()
         self.mavlink2rest.set_component_id(component_id)
+        self.pending = b""
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         """Behavior when a new connection is stablished."""
@@ -65,11 +93,7 @@ class TcpNmeaProtocol(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         """What happens when data is received from a client socket."""
-        message = data.decode()
-        logger.info(f"Message received for component {self.mavlink2rest.component_id}: {message}")
-        mavlink_package = TrafficController.parse_mavlink_package(message)
-        asyncio.create_task(TrafficController.forward_message(mavlink_package, self.mavlink2rest))
-        logger.info("Successfully forwarded mavlink coordinates package.")
+        self.pending = forward_sentences(self.pending + data, self.mavlink2rest)
 
 
 class UdpNmeaProtocol(asyncio.DatagramProtocol):
@@ -84,11 +108,7 @@ class UdpNmeaProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
         """What happens when data is received from a client socket."""
-        message = data.decode()
-        logger.info(f"Message received for component {self.mavlink2rest.component_id}: {message}")
-        mavlink_package = TrafficController.parse_mavlink_package(message)
-        asyncio.create_task(TrafficController.forward_message(mavlink_package, self.mavlink2rest))
-        logger.info("Successfully forwarded mavlink coordinates package.")
+        forward_sentences(data + b"\n", self.mavlink2rest)
 
 
 class TrafficController:
