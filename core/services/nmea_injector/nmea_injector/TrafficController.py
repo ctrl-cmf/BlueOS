@@ -1,8 +1,9 @@
 #!/usr/bin/python
 
 import asyncio
+import re
 from enum import Enum
-from typing import Annotated, Dict, List, Tuple, Union
+from typing import Annotated, Dict, Iterable, List, Optional, Tuple, Union
 
 import pynmea2
 from commonwealth.mavlink_comm.MavlinkComm import MavlinkMessenger
@@ -12,6 +13,48 @@ from nmea_injector.exceptions import UnsupportedSocketKind
 from nmea_injector.MavlinkNMEA import MavlinkGpsInput, parse_mavlink_from_sentence
 from nmea_injector.settings import NmeaInjectorSettingsSpecV1, SettingsV1
 from pydantic import BaseModel, Field
+
+LINE_BREAK = re.compile(rb"\r\n|\r|\n")
+# NMEA sentences are at most 82 characters long, so a longer unfinished line is not a sentence
+MAX_PENDING_BYTES = 1024
+
+
+def split_lines(data: bytes) -> List[bytes]:
+    return [line for line in LINE_BREAK.split(data) if line]
+
+
+class NmeaLineBuffer:
+    """Turns a TCP byte stream into complete lines, keeping the unfinished last line for the next read."""
+
+    def __init__(self) -> None:
+        self._pending = b""
+
+    def feed(self, data: bytes) -> List[bytes]:
+        *complete, self._pending = LINE_BREAK.split(self._pending + data)
+        if len(self._pending) > MAX_PENDING_BYTES:
+            logger.debug(f"Dropped {len(self._pending)} bytes without a line break.")
+            self._pending = b""
+        return [line for line in complete if line]
+
+    def flush(self) -> List[bytes]:
+        lines = split_lines(self._pending)
+        self._pending = b""
+        return lines
+
+
+def forward_lines(lines: Iterable[bytes], mavlink2rest: MavlinkMessenger) -> None:
+    """Forward every line that holds a supported sentence. Anything else is dropped, so bad input never
+    raises into the asyncio transport, which would close the connection."""
+    for line in lines:
+        try:
+            message = line.decode()
+            mavlink_package = TrafficController.parse_mavlink_package(message)
+        except (AttributeError, TypeError, ValueError) as error:
+            logger.debug(f"Dropped NMEA line {line!r}: {error!r}")
+            continue
+        logger.info(f"Message received for component {mavlink2rest.component_id}: {message}")
+        asyncio.create_task(TrafficController.forward_message(mavlink_package, mavlink2rest))
+        logger.info("Successfully forwarded mavlink coordinates package.")
 
 
 class SocketKind(str, Enum):
@@ -57,6 +100,7 @@ class TcpNmeaProtocol(asyncio.Protocol):
     def __init__(self, component_id: int) -> None:
         self.mavlink2rest = MavlinkMessenger()
         self.mavlink2rest.set_component_id(component_id)
+        self.line_buffer = NmeaLineBuffer()
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         """Behavior when a new connection is stablished."""
@@ -65,11 +109,11 @@ class TcpNmeaProtocol(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         """What happens when data is received from a client socket."""
-        message = data.decode()
-        logger.info(f"Message received for component {self.mavlink2rest.component_id}: {message}")
-        mavlink_package = TrafficController.parse_mavlink_package(message)
-        asyncio.create_task(TrafficController.forward_message(mavlink_package, self.mavlink2rest))
-        logger.info("Successfully forwarded mavlink coordinates package.")
+        forward_lines(self.line_buffer.feed(data), self.mavlink2rest)
+
+    def connection_lost(self, exc: Optional[Exception]) -> None:
+        """A sender that closes right after its last sentence may not have ended it with a line break."""
+        forward_lines(self.line_buffer.flush(), self.mavlink2rest)
 
 
 class UdpNmeaProtocol(asyncio.DatagramProtocol):
@@ -84,11 +128,7 @@ class UdpNmeaProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
         """What happens when data is received from a client socket."""
-        message = data.decode()
-        logger.info(f"Message received for component {self.mavlink2rest.component_id}: {message}")
-        mavlink_package = TrafficController.parse_mavlink_package(message)
-        asyncio.create_task(TrafficController.forward_message(mavlink_package, self.mavlink2rest))
-        logger.info("Successfully forwarded mavlink coordinates package.")
+        forward_lines(split_lines(data), self.mavlink2rest)
 
 
 class TrafficController:
